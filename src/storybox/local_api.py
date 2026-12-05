@@ -37,8 +37,9 @@ WIFI_CONNECT_FILE = DATA_DIR / "wifi-connect-operation.json"
 REGISTRATION_WINDOW_FILE = DATA_DIR / "registration-window.json"
 REGISTRATION_WINDOW_SECONDS = 10 * 60
 SYNC_FILE = DATA_DIR / "sync-state.json"
+SYNC_PROGRESS_FILE = DATA_DIR / "sync-progress.json"
 SYNC_JOURNAL_FILE = DATA_DIR / "sync-journal.json"
-LIBRARY_DIR = Path(os.environ.get("STORYBOX_LIBRARY_DIR", str(HOME / "storybox-library")))
+LIBRARY_DIR = Path(os.environ.get("STORYBOX_LIBRARY_DIR", str(DATA_DIR / "library")))
 WIFI_INTERFACE = os.environ.get("STORYBOX_WIFI_INTERFACE", "wlan0")
 MPV_SOCKET = Path(os.environ.get("STORYBOX_MPV_SOCKET", "/tmp/lunii-player.sock"))
 HOST = os.environ.get("STORYBOX_API_HOST", "127.0.0.1")
@@ -47,6 +48,8 @@ AUTH_FILE = DATA_DIR / "auth.json"
 FIRMWARE_VERSION = os.environ.get("STORYBOX_FIRMWARE_VERSION", "0.1.0")
 MAX_BODY_BYTES = 1024 * 1024
 MAX_DOWNLOAD_BYTES = 512 * 1024 * 1024
+MAX_STORY_TREE_BYTES = 1024 * 1024
+STORY_TREE_FILENAME = "tree.json"
 STATE_LOCK = threading.RLock()
 SYNC_THREAD: threading.Thread | None = None
 SYNC_PROGRESS = {"sync_status": "idle", "stories": []}
@@ -93,6 +96,94 @@ def atomic_json(path: Path, value, mode: int = 0o600):
         except FileNotFoundError:
             pass
         raise
+
+
+def set_sync_progress(progress):
+    global SYNC_PROGRESS
+    with STATE_LOCK:
+        SYNC_PROGRESS = dict(progress)
+        atomic_json(SYNC_PROGRESS_FILE, SYNC_PROGRESS)
+
+
+def persist_sync_progress():
+    with STATE_LOCK:
+        atomic_json(SYNC_PROGRESS_FILE, SYNC_PROGRESS)
+
+
+def finalize_sync_story_statuses(progress, committed, error=None):
+    """Convert internal sync progress to the Postman device status contract."""
+    stories = [
+        dict(item)
+        for item in progress.get("stories", [])
+        if isinstance(item, dict)
+    ]
+
+    if committed:
+        for item in stories:
+            item["status"] = "installed"
+            item.pop("error", None)
+
+        existing_ids = {str(item.get("id")) for item in stories}
+        for deleted_id in progress.get("deleted_story_ids", []):
+            if str(deleted_id) not in existing_ids:
+                stories.append({
+                    "id": deleted_id,
+                    "status": "deleted",
+                })
+                existing_ids.add(str(deleted_id))
+    else:
+        for item in stories:
+            if item.get("status") in ("downloading", "downloaded"):
+                item["status"] = "failed"
+                item["error"] = error or "Sync did not complete"
+
+    progress["stories"] = stories
+    return progress
+
+
+def recover_sync_progress():
+    global SYNC_PROGRESS
+
+    progress = read_json(
+        SYNC_PROGRESS_FILE,
+        {"sync_status": "idle", "stories": []},
+    )
+    if not isinstance(progress, dict):
+        progress = {"sync_status": "idle", "stories": []}
+
+    if progress.get("sync_status") == "syncing":
+        committed_state = read_json(SYNC_FILE, {})
+        committed = (
+            isinstance(committed_state, dict)
+            and progress.get("transaction_id") is not None
+            and committed_state.get("transaction_id")
+                == progress.get("transaction_id")
+        )
+
+        if committed:
+            progress["sync_status"] = "completed"
+            progress["sync_version"] = committed_state.get("sync_version")
+            progress.pop("error", None)
+            progress.pop("interrupted", None)
+            finalize_sync_story_statuses(progress, committed=True)
+        else:
+            progress["sync_status"] = "failed"
+            progress["error"] = (
+                "Sync was interrupted by an API restart. "
+                "Start a new sync to retry."
+            )
+            progress["interrupted"] = True
+            finalize_sync_story_statuses(
+                progress,
+                committed=False,
+                error=progress["error"],
+            )
+
+    if not isinstance(progress.get("stories"), list):
+        progress["stories"] = []
+
+    SYNC_PROGRESS = progress
+    atomic_json(SYNC_PROGRESS_FILE, SYNC_PROGRESS)
 
 
 
@@ -519,20 +610,21 @@ def validate_wifi_networks(networks):
     return clean
 
 
+
 def apply_setup(payload):
     if not isinstance(payload, dict):
         raise APIError("invalid_request", "setup body must be a JSON object")
 
-    setup = {
+    setup_updates = {
         key: payload[key]
         for key in ("name", "avatar_id", "child_name", "paired_at", "status_report_interval_seconds")
         if key in payload
     }
-    if "name" not in setup and "device_name" in payload:
-        setup["name"] = payload["device_name"]
+    if "name" not in setup_updates and "device_name" in payload:
+        setup_updates["name"] = payload["device_name"]
 
-    if "name" in setup and (
-        not isinstance(setup["name"], str) or not setup["name"].strip()
+    if "name" in setup_updates and (
+        not isinstance(setup_updates["name"], str) or not setup_updates["name"].strip()
     ):
         raise APIError("invalid_request", "name must be a non-empty string")
 
@@ -566,8 +658,17 @@ def apply_setup(payload):
                 409,
             )
 
+        current_setup = read_json(SETUP_FILE, {})
+        if not isinstance(current_setup, dict):
+            current_setup = {}
+        current_setup.update(setup_updates)
+
         if settings is not None:
-            atomic_json(SETTINGS_FILE, settings)
+            current_settings = read_json(SETTINGS_FILE, {})
+            if not isinstance(current_settings, dict):
+                current_settings = {}
+            merge_settings(current_settings, settings)
+            atomic_json(SETTINGS_FILE, current_settings)
 
         if networks is not None:
             atomic_json(WIFI_FILE, networks)
@@ -577,34 +678,128 @@ def apply_setup(payload):
             state["sync_version"] = sync_version
             atomic_json(SYNC_FILE, state)
 
-        atomic_json(SETUP_FILE, setup)
+        atomic_json(SETUP_FILE, current_setup)
 
     return {"ok": True}
+
+
+def validate_time(value, field):
+    if not isinstance(value, str) or not re.fullmatch(
+        r"(?:[01]\d|2[0-3]):[0-5]\d(?::[0-5]\d)?", value
+    ):
+        raise APIError(
+            "invalid_request",
+            f"{field} must use HH:MM or HH:MM:SS format",
+        )
 
 
 def validate_settings(settings):
     if not isinstance(settings, dict):
         raise APIError("invalid_request", "settings must be a JSON object")
-    if "max_volume" in settings and (
-        isinstance(settings["max_volume"], bool)
-        or not isinstance(settings["max_volume"], int)
-        or not 0 <= settings["max_volume"] <= 100
-    ):
-        raise APIError("invalid_request", "max_volume must be an integer from 0 to 100")
-    if "continuous_playback" in settings and not isinstance(settings["continuous_playback"], bool):
-        raise APIError("invalid_request", "continuous_playback must be boolean")
-    if "audio_prompts" in settings and not isinstance(settings["audio_prompts"], bool):
-        raise APIError("invalid_request", "audio_prompts must be boolean")
+
+    boolean_fields = ("night_mode", "continuous_playback", "audio_prompts")
+    for field in boolean_fields:
+        if field in settings and not isinstance(settings[field], bool):
+            raise APIError("invalid_request", f"{field} must be boolean")
+
+    for field in ("max_volume",):
+        if field in settings and (
+            isinstance(settings[field], bool)
+            or not isinstance(settings[field], int)
+            or not 0 <= settings[field] <= 100
+        ):
+            raise APIError("invalid_request", f"{field} must be an integer from 0 to 100")
+
+    if "default_story_id" in settings:
+        value = settings["default_story_id"]
+        if value is not None and (
+            isinstance(value, bool) or not isinstance(value, int)
+        ):
+            raise APIError("invalid_request", "default_story_id must be an integer or null")
+
     if "language" in settings and settings["language"] not in ("en", "ar", "fr"):
         raise APIError("invalid_request", "language must be en, ar or fr")
+
+    if "night_mode_schedule" in settings:
+        schedule = settings["night_mode_schedule"]
+        if schedule is not None:
+            if not isinstance(schedule, dict):
+                raise APIError("invalid_request", "night_mode_schedule must be an object or null")
+
+            for field in ("start_time", "end_time"):
+                if field in schedule:
+                    validate_time(schedule[field], f"night_mode_schedule.{field}")
+
+            if "max_volume" in schedule and (
+                isinstance(schedule["max_volume"], bool)
+                or not isinstance(schedule["max_volume"], int)
+                or not 0 <= schedule["max_volume"] <= 100
+            ):
+                raise APIError(
+                    "invalid_request",
+                    "night_mode_schedule.max_volume must be an integer from 0 to 100",
+                )
+
+            if "auto_off_minutes" in schedule and (
+                isinstance(schedule["auto_off_minutes"], bool)
+                or not isinstance(schedule["auto_off_minutes"], int)
+                or schedule["auto_off_minutes"] < 0
+            ):
+                raise APIError(
+                    "invalid_request",
+                    "night_mode_schedule.auto_off_minutes must be a non-negative integer",
+                )
+
+    if "lock_schedule" in settings:
+        schedule = settings["lock_schedule"]
+        if schedule is not None:
+            if not isinstance(schedule, dict):
+                raise APIError("invalid_request", "lock_schedule must be an object or null")
+
+            if "enabled" in schedule and not isinstance(schedule["enabled"], bool):
+                raise APIError("invalid_request", "lock_schedule.enabled must be boolean")
+
+            for field in ("start_time", "end_time"):
+                if field in schedule:
+                    validate_time(schedule[field], f"lock_schedule.{field}")
+
+            if "days_of_week" in schedule:
+                days = schedule["days_of_week"]
+                if (
+                    not isinstance(days, list)
+                    or any(
+                        isinstance(day, bool) or not isinstance(day, int) or not 0 <= day <= 6
+                        for day in days
+                    )
+                    or len(days) != len(set(days))
+                ):
+                    raise APIError(
+                        "invalid_request",
+                        "lock_schedule.days_of_week must contain unique integers from 0 to 6",
+                    )
+
     return settings
+
+
+def merge_settings(current, updates):
+    for key, value in updates.items():
+        if (
+            key in ("night_mode_schedule", "lock_schedule")
+            and isinstance(value, dict)
+            and isinstance(current.get(key), dict)
+        ):
+            current[key].update(value)
+        else:
+            current[key] = value
 
 
 def apply_settings(payload):
     validate_settings(payload)
     with STATE_LOCK:
         current = read_json(SETTINGS_FILE, {})
-        current.update(payload)
+        if not isinstance(current, dict):
+            current = {}
+        merge_settings(current, payload)
         atomic_json(SETTINGS_FILE, current)
     return {"ok": True}
 
@@ -707,6 +902,71 @@ def download_file(url: str, destination: Path, expected_size, expected_sha):
         raise
 
 
+def validate_story_tree(tree, story_id):
+    if not isinstance(tree, dict):
+        raise APIError("invalid_sync", f"Story {story_id} tree must be an object")
+
+    nodes = tree.get("nodes")
+    root_id = tree.get("rootNodeId")
+
+    if not isinstance(nodes, dict) or not nodes:
+        raise APIError("invalid_sync", f"Story {story_id} tree requires a non-empty nodes object")
+
+    if not isinstance(root_id, str) or not root_id or root_id not in nodes:
+        raise APIError("invalid_sync", f"Story {story_id} tree has an invalid rootNodeId")
+
+    for node_id, node in nodes.items():
+        if not isinstance(node_id, str) or not node_id:
+            raise APIError("invalid_sync", f"Story {story_id} tree has an invalid node key")
+
+        if not isinstance(node, dict) or node.get("id") != node_id:
+            raise APIError(
+                "invalid_sync",
+                f"Story {story_id} tree node id does not match key {node_id}",
+            )
+
+        choices = node.get("choices", [])
+        if not isinstance(choices, list):
+            raise APIError(
+                "invalid_sync",
+                f"Story {story_id} node {node_id} choices must be an array",
+            )
+
+        for choice in choices:
+            if not isinstance(choice, dict):
+                raise APIError(
+                    "invalid_sync",
+                    f"Story {story_id} node {node_id} has an invalid choice",
+                )
+
+            target_id = choice.get("targetNodeId")
+            if not isinstance(target_id, str) or target_id not in nodes:
+                raise APIError(
+                    "invalid_sync",
+                    f"Story {story_id} node {node_id} has an invalid choice target",
+                )
+
+    try:
+        serialized = json.dumps(
+            tree,
+            ensure_ascii=False,
+            allow_nan=False,
+            separators=(",", ":"),
+        )
+        tree_size = len(serialized.encode("utf-8"))
+    except (TypeError, ValueError, UnicodeEncodeError) as exc:
+        raise APIError(
+            "invalid_sync",
+            f"Story {story_id} tree is not valid JSON: {exc}",
+        ) from exc
+
+    if tree_size > MAX_STORY_TREE_BYTES:
+        raise APIError(
+            "invalid_sync",
+            f"Story {story_id} tree exceeds the 1 MiB limit",
+        )
+
+
 def normalize_story_files(story):
     files = story.get("files")
     if files is None:
@@ -753,12 +1013,24 @@ def validate_sync_payload(payload):
             raise APIError("invalid_sync", f"Duplicate story id: {story_id}")
         story_ids.add(story_id)
 
+        tree = story.get("tree")
+        if tree is not None:
+            validate_story_tree(tree, story_id)
+
         paths = []
         for file_info in normalize_story_files(story):
             if not isinstance(file_info, dict):
                 raise APIError("invalid_sync", f"Story {story_id} has an invalid files entry")
 
             relative = safe_relative_path(file_info.get("path") or file_info.get("filename"))
+            if tree is not None and (
+                relative == Path(STORY_TREE_FILENAME)
+                or Path(STORY_TREE_FILENAME) in relative.parents
+            ):
+                raise APIError(
+                    "invalid_sync",
+                    f"Story {story_id} uses the reserved {STORY_TREE_FILENAME} path",
+                )
             paths.append(relative)
 
             url = file_info.get("download_url")
@@ -953,11 +1225,10 @@ def recover_sync_transaction():
     return True
 
 
-def sync_worker(payload):
+def sync_worker(payload, transaction_id):
     global SYNC_PROGRESS
 
     stage_dir = None
-    transaction_id = str(uuid.uuid4())
     journal_created = False
 
     try:
@@ -989,14 +1260,18 @@ def sync_worker(payload):
             item = {"id": story["id"], "status": "downloading", "error": None}
 
             with STATE_LOCK:
-                SYNC_PROGRESS = {
+                set_sync_progress({
                     "sync_status": "syncing",
+                    "transaction_id": transaction_id,
                     "sync_version": version,
+                    "deleted_story_ids": list(
+                        SYNC_PROGRESS.get("deleted_story_ids", [])
+                    ),
                     "stories": [
                         dict(result)
                         for result in SYNC_PROGRESS.get("stories", [])
                     ] + [dict(item)],
-                }
+                })
 
             try:
                 story_dir = stage_dir / story_id
@@ -1011,7 +1286,14 @@ def sync_worker(payload):
                         file_info.get("size_bytes"),
                         file_info.get("sha256"),
                     )
-                item["status"] = "downloaded"
+
+                if story.get("tree") is not None:
+                    atomic_json(
+                        story_dir / STORY_TREE_FILENAME,
+                        story["tree"],
+                    )
+
+                # Keep the story as downloading until the library commits.
             except Exception as exc:
                 item["status"] = "failed"
                 item["error"] = str(exc)
@@ -1023,6 +1305,7 @@ def sync_worker(payload):
                         if result.get("id") == item["id"]:
                             current[index] = dict(item)
                             break
+                    persist_sync_progress()
 
         had_library = LIBRARY_DIR.exists()
         journal = {
@@ -1082,14 +1365,14 @@ def sync_worker(payload):
             )
 
         with STATE_LOCK:
-            SYNC_PROGRESS = {
+            progress = dict(SYNC_PROGRESS)
+            progress.update({
                 "sync_status": "completed",
+                "transaction_id": transaction_id,
                 "sync_version": version,
-                "stories": [
-                    dict(result)
-                    for result in SYNC_PROGRESS.get("stories", [])
-                ],
-            }
+            })
+            finalize_sync_story_statuses(progress, committed=True)
+            set_sync_progress(progress)
 
     except Exception as exc:
         if SYNC_JOURNAL_FILE.is_symlink() or SYNC_JOURNAL_FILE.exists():
@@ -1121,15 +1404,19 @@ def sync_worker(payload):
             )
 
         with STATE_LOCK:
-            SYNC_PROGRESS = {
+            progress = dict(SYNC_PROGRESS)
+            progress.update({
                 "sync_status": "completed" if committed else "failed",
+                "transaction_id": transaction_id,
                 "sync_version": state.get("sync_version") if committed else None,
-                "stories": [
-                    dict(result)
-                    for result in SYNC_PROGRESS.get("stories", [])
-                ],
                 "error": error_message,
-            }
+            })
+            finalize_sync_story_statuses(
+                progress,
+                committed=committed,
+                error=error_message,
+            )
+            set_sync_progress(progress)
 
     finally:
         if stage_dir is not None and stage_dir.exists():
@@ -1158,10 +1445,16 @@ def start_sync(payload):
                 409,
             )
 
-        SYNC_PROGRESS = {"sync_status": "syncing", "stories": []}
+        transaction_id = str(uuid.uuid4())
+        set_sync_progress({
+            "sync_status": "syncing",
+            "transaction_id": transaction_id,
+            "stories": [],
+            "deleted_story_ids": list(payload.get("deleted_story_ids", [])),
+        })
         SYNC_THREAD = threading.Thread(
             target=sync_worker,
-            args=(payload,),
+            args=(payload, transaction_id),
             daemon=True,
         )
         SYNC_THREAD.start()
@@ -1169,43 +1462,94 @@ def start_sync(payload):
     return {"accepted": True}
 
 
+def get_mpv_status():
+    """Read actual playback state and volume from the MPV IPC socket."""
+    import socket
+
+    if not MPV_SOCKET.exists():
+        return "stopped", None
+
+    def get_property(name):
+        request = {
+            "command": ["get_property", name],
+            "request_id": 1,
+        }
+
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
+            client.settimeout(0.5)
+            client.connect(str(MPV_SOCKET))
+            client.sendall((json.dumps(request) + "\n").encode())
+
+            response = bytearray()
+            while b"\n" not in response:
+                chunk = client.recv(4096)
+                if not chunk:
+                    raise ConnectionError("MPV closed the IPC connection")
+                response.extend(chunk)
+                if len(response) > 65536:
+                    raise ValueError("MPV IPC response is too large")
+
+        result = json.loads(bytes(response).split(b"\n", 1)[0])
+        if result.get("error") != "success":
+            raise RuntimeError(f"MPV property {name} unavailable")
+        return result.get("data")
+
+    try:
+        paused = get_property("pause")
+        idle = get_property("idle-active")
+        eof = get_property("eof-reached")
+        raw_volume = get_property("volume")
+
+        if idle:
+            playback_state = "idle"
+        elif eof:
+            playback_state = "stopped"
+        elif paused:
+            playback_state = "paused"
+        else:
+            playback_state = "playing"
+
+        volume = None
+        if isinstance(raw_volume, (int, float)) and not isinstance(raw_volume, bool):
+            volume = max(0, min(100, round(raw_volume)))
+
+        return playback_state, volume
+
+    except (OSError, ValueError, TypeError, KeyError, RuntimeError):
+        return "stopped", None
+
+
 def get_status():
     identity = get_device_identity()
     setup = read_json(SETUP_FILE, {})
-    settings = read_json(SETTINGS_FILE, {})
     sync_state = read_json(SYNC_FILE, {"sync_version": 0, "stories": []})
+
     try:
         free = shutil.disk_usage(LIBRARY_DIR if LIBRARY_DIR.exists() else HOME)
         storage_free, storage_total = free.free, free.total
     except OSError:
         storage_free = storage_total = 0
 
-    playback_state = "idle"
-    current_story_id = None
-    if MPV_SOCKET.exists():
-        try:
-            import socket
-            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
-                client.settimeout(0.25)
-                client.connect(str(MPV_SOCKET))
-                client.sendall(b'{"command":["get_property","pause"]}\n')
-                response = client.recv(4096).decode("utf-8", "replace")
-            paused = json.loads(response).get("data")
-            playback_state = "paused" if paused else "playing"
-        except Exception:
-            playback_state = "stopped"
+    playback_state, current_volume = get_mpv_status()
 
-    wifi_state = run_command("nmcli", "-g", "GENERAL.STATE", "device", "show", WIFI_INTERFACE)
-    connected = wifi_state.returncode == 0 and wifi_state.stdout.strip().startswith("100")
+    wifi_state = run_command(
+        "nmcli", "-g", "GENERAL.STATE", "device", "show", WIFI_INTERFACE
+    )
+    connected = (
+        wifi_state.returncode == 0
+        and wifi_state.stdout.strip().startswith("100")
+    )
+
     with STATE_LOCK:
         progress = dict(SYNC_PROGRESS)
+
     return {
         "device_id": identity["device_id"],
         "online": True,
         "wifi_connected": connected,
         "playback_state": playback_state,
-        "current_story_id": current_story_id,
-        "volume": settings.get("max_volume", 70),
+        "current_story_id": None,
+        "volume": current_volume,
         "sync_status": progress.get("sync_status", "idle"),
         "sync_version": sync_state.get("sync_version", 0),
         "storage_free_bytes": storage_free,
@@ -1300,6 +1644,12 @@ class StoryBoxAPIHandler(BaseHTTPRequestHandler):
 
         if method == "GET" and path == "/device/info":
             return 200, device_info()
+        if method == "GET" and path == "/device/setup":
+            with STATE_LOCK:
+                return 200, read_json(SETUP_FILE, {})
+        if method == "GET" and path == "/device/settings":
+            with STATE_LOCK:
+                return 200, read_json(SETTINGS_FILE, {})
         if method == "GET" and path == "/device/wifi/scan":
             return 200, scan_wifi()
         if method == "POST" and path == "/device/wifi/connect":
@@ -1395,11 +1745,13 @@ class StoryBoxAPIHandler(BaseHTTPRequestHandler):
 
 def main():
     DATA_DIR.mkdir(parents=True, exist_ok=True)
+    os.chmod(DATA_DIR, 0o700)
     if not AUTH_FILE.exists():
         initialize_registration_window()
     try:
         recover_sync_transaction()
         recover_wifi_connect_operation(force=True)
+        recover_sync_progress()
     except Exception as exc:
         raise SystemExit(f"StoryBox sync recovery failed; API startup stopped: {exc}") from exc
 

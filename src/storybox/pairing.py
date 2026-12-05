@@ -3,6 +3,7 @@
 
 import ipaddress
 import json
+import os
 import shutil
 import subprocess
 import sys
@@ -38,6 +39,7 @@ def main():
     identity = get_device_identity()
     base = identity_path().parent
     base.mkdir(parents=True, exist_ok=True)
+    os.chmod(base, 0o700)
     payload_path = base / "pairing-draft.json"
     qr_path = base / "pairing-draft.png"
 
@@ -53,7 +55,9 @@ def main():
     }
 
     payload_path.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+    os.chmod(payload_path, 0o600)
     subprocess.run([qrencode, "-o", str(qr_path), "-t", "PNG", url], check=True)
+    os.chmod(qr_path, 0o600)
 
     print(f"QR image: {qr_path}")
     print(f"Device ID: {identity['device_id']}")

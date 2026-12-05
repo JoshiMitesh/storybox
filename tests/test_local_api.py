@@ -402,7 +402,7 @@ class SyncWorkerTests(unittest.TestCase):
         with patch.object(
             local_api, "download_file", side_effect=OSError("simulated download failure")
         ):
-            local_api.sync_worker(self.payload)
+            local_api.sync_worker(self.payload, "00000000-0000-4000-8000-000000000001")
 
         self.assertEqual((self.library / "old.txt").read_text(), "old")
         self.assertEqual(local_api.read_json(local_api.SYNC_FILE, {}), old_state)
@@ -423,7 +423,7 @@ class SyncWorkerTests(unittest.TestCase):
                 side_effect=APIError("state_unavailable", "simulated state read failure", 500),
             ),
         ):
-            local_api.sync_worker(self.payload)
+            local_api.sync_worker(self.payload, "00000000-0000-4000-8000-000000000001")
 
         self.assertEqual(local_api.SYNC_PROGRESS["sync_status"], "failed")
         self.assertIn(
@@ -444,7 +444,7 @@ class SyncWorkerTests(unittest.TestCase):
         )
 
         with patch.object(local_api, "download_file", side_effect=self.fake_download):
-            local_api.sync_worker(self.payload)
+            local_api.sync_worker(self.payload, "00000000-0000-4000-8000-000000000001")
 
         installed_file = self.library / "story_new" / "audio" / "story.mp3"
         self.assertEqual(installed_file.read_bytes(), b"test")
@@ -469,7 +469,7 @@ class SyncWorkerTests(unittest.TestCase):
                 side_effect=OSError("simulated cleanup failure"),
             ),
         ):
-            local_api.sync_worker(self.payload)
+            local_api.sync_worker(self.payload, "00000000-0000-4000-8000-000000000001")
 
         state = local_api.read_json(local_api.SYNC_FILE, {})
         self.assertEqual(state["sync_version"], 7)
