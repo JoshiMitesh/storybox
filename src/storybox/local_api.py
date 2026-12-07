@@ -34,6 +34,8 @@ SETUP_FILE = DATA_DIR / "setup.json"
 SETTINGS_FILE = DATA_DIR / "settings.json"
 WIFI_FILE = DATA_DIR / "wifi-networks.json"
 WIFI_CONNECT_FILE = DATA_DIR / "wifi-connect-operation.json"
+WIFI_RESET_REQUEST_FILE = DATA_DIR / "wifi-reset-request.json"
+WIFI_RESET_RESULT_FILE = DATA_DIR / "wifi-reset-result.json"
 REGISTRATION_WINDOW_FILE = DATA_DIR / "registration-window.json"
 REGISTRATION_WINDOW_SECONDS = 10 * 60
 SYNC_FILE = DATA_DIR / "sync-state.json"
@@ -1560,6 +1562,36 @@ def get_status():
     }
 
 
+def request_home_wifi_removal():
+    request_id = str(uuid.uuid4())
+    WIFI_RESET_RESULT_FILE.unlink(missing_ok=True)
+    atomic_json(WIFI_RESET_REQUEST_FILE, {
+        "request_id": request_id,
+        "expires_at": time.time() + 35,
+    })
+
+    deadline = time.monotonic() + 35
+    while time.monotonic() < deadline:
+        result = read_json(WIFI_RESET_RESULT_FILE, None)
+        if isinstance(result, dict) and result.get("request_id") == request_id:
+            WIFI_RESET_RESULT_FILE.unlink(missing_ok=True)
+            if result.get("ok") is True:
+                return
+            raise APIError(
+                "wifi_reset_failed",
+                result.get("error") or "Could not remove saved home Wi-Fi",
+                503,
+            )
+        time.sleep(0.25)
+
+    WIFI_RESET_REQUEST_FILE.unlink(missing_ok=True)
+    raise APIError(
+        "wifi_reset_timeout",
+        "The Wi-Fi manager did not acknowledge the reset request",
+        504,
+    )
+
+
 def reset_parent_data():
     with STATE_LOCK:
         if SYNC_THREAD and SYNC_THREAD.is_alive():
@@ -1576,10 +1608,42 @@ def reset_parent_data():
                 409,
             )
 
-        for path in (SETUP_FILE, SETTINGS_FILE, WIFI_FILE, SYNC_FILE):
+        if LIBRARY_DIR.is_symlink():
+            raise APIError(
+                "library_unavailable",
+                "Cannot reset a symbolic-link story library",
+                409,
+            )
+        if LIBRARY_DIR.exists() and not LIBRARY_DIR.is_dir():
+            raise APIError(
+                "library_unavailable",
+                "Story library path is not a directory",
+                409,
+            )
+
+        request_home_wifi_removal()
+
+        for path in (
+            AUTH_FILE,
+            SETUP_FILE,
+            SETTINGS_FILE,
+            WIFI_FILE,
+            WIFI_CONNECT_FILE,
+            REGISTRATION_WINDOW_FILE,
+            SYNC_FILE,
+            SYNC_PROGRESS_FILE,
+            DATA_DIR / "pairing-draft.json",
+            DATA_DIR / "pairing-draft.png",
+        ):
             path.unlink(missing_ok=True)
 
-        # Keep downloaded audio and the legacy local story library.
+        if LIBRARY_DIR.exists():
+            shutil.rmtree(LIBRARY_DIR)
+
+        with STATE_LOCK:
+            global SYNC_PROGRESS
+            SYNC_PROGRESS = {"sync_status": "idle", "stories": []}
+
         return {"ok": True}
 
 

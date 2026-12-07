@@ -490,6 +490,7 @@ class SetupResetSafetyTests(unittest.TestCase):
         self.wifi_file = self.data_dir / "wifi-networks.json"
         self.sync_file = self.data_dir / "sync-state.json"
         self.journal_file = self.data_dir / "sync-journal.json"
+        self.library_dir = self.data_dir / "library"
 
         self.patches = [
             patch.object(local_api, "DATA_DIR", self.data_dir),
@@ -498,6 +499,13 @@ class SetupResetSafetyTests(unittest.TestCase):
             patch.object(local_api, "WIFI_FILE", self.wifi_file),
             patch.object(local_api, "SYNC_FILE", self.sync_file),
             patch.object(local_api, "SYNC_JOURNAL_FILE", self.journal_file),
+            patch.object(local_api, "AUTH_FILE", self.data_dir / "auth.json"),
+            patch.object(local_api, "WIFI_CONNECT_FILE", self.data_dir / "wifi-connect-operation.json"),
+            patch.object(local_api, "REGISTRATION_WINDOW_FILE", self.data_dir / "registration-window.json"),
+            patch.object(local_api, "SYNC_PROGRESS_FILE", self.data_dir / "sync-progress.json"),
+            patch.object(local_api, "LIBRARY_DIR", self.library_dir),
+            patch.object(local_api, "WIFI_RESET_REQUEST_FILE", self.data_dir / "wifi-reset-request.json"),
+            patch.object(local_api, "WIFI_RESET_RESULT_FILE", self.data_dir / "wifi-reset-result.json"),
         ]
         for item in self.patches:
             item.start()
@@ -585,6 +593,57 @@ class SetupResetSafetyTests(unittest.TestCase):
         self.assertTrue(self.setup_file.exists())
         self.assertTrue(self.sync_file.exists())
         self.assertTrue(self.journal_file.exists())
+
+
+    def test_reset_clears_parent_data_but_preserves_device_identity_and_backup(self):
+        removable = (
+            self.data_dir / "auth.json",
+            self.setup_file,
+            self.settings_file,
+            self.wifi_file,
+            self.data_dir / "wifi-connect-operation.json",
+            self.data_dir / "registration-window.json",
+            self.sync_file,
+            self.data_dir / "sync-progress.json",
+            self.data_dir / "pairing-draft.json",
+            self.data_dir / "pairing-draft.png",
+        )
+        for file_path in removable:
+            file_path.write_text("test-data", encoding="utf-8")
+
+        self.library_dir.mkdir()
+        (self.library_dir / "story.mp3").write_bytes(b"story")
+
+        identity = self.data_dir / "device.json"
+        identity.write_text('{"serial": "sb-0023"}', encoding="utf-8")
+        auth_backup = self.data_dir / "auth.json.backup-test"
+        auth_backup.write_text("backup", encoding="utf-8")
+
+        with patch.object(local_api, "request_home_wifi_removal") as remove_wifi:
+            result = local_api.reset_parent_data()
+
+        self.assertEqual(result, {"ok": True})
+        remove_wifi.assert_called_once()
+        for file_path in removable:
+            self.assertFalse(file_path.exists(), str(file_path))
+        self.assertFalse(self.library_dir.exists())
+        self.assertEqual(identity.read_text(encoding="utf-8"), '{"serial": "sb-0023"}')
+        self.assertEqual(auth_backup.read_text(encoding="utf-8"), "backup")
+
+    def test_reset_wifi_failure_preserves_parent_data(self):
+        self.setup_file.write_text('{"name": "Keep"}', encoding="utf-8")
+        self.wifi_file.write_text('{"networks": []}', encoding="utf-8")
+
+        with patch.object(
+            local_api,
+            "request_home_wifi_removal",
+            side_effect=APIError("wifi_reset_failed", "simulated failure", 503),
+        ):
+            with self.assertRaises(APIError):
+                local_api.reset_parent_data()
+
+        self.assertTrue(self.setup_file.exists())
+        self.assertTrue(self.wifi_file.exists())
 
 
 if __name__ == "__main__":
