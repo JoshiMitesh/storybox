@@ -427,6 +427,10 @@ class SyncWorkerTests(unittest.TestCase):
 
         self.assertEqual(local_api.SYNC_PROGRESS["sync_status"], "failed")
         self.assertIn(
+            "Story sync failed; sensitive request details were omitted",
+            local_api.SYNC_PROGRESS["error"],
+        )
+        self.assertNotIn(
             "simulated download failure",
             local_api.SYNC_PROGRESS["error"],
         )
@@ -448,14 +452,87 @@ class SyncWorkerTests(unittest.TestCase):
 
         installed_file = self.library / "story_new" / "audio" / "story.mp3"
         self.assertEqual(installed_file.read_bytes(), b"test")
-        self.assertFalse((self.library / "old.txt").exists())
+        self.assertEqual((self.library / "old.txt").read_text(), "old")
 
         state = local_api.read_json(local_api.SYNC_FILE, {})
         self.assertEqual(state["sync_version"], 7)
+        self.assertEqual(
+            {str(item["id"]) for item in state["stories"]},
+            {"old_story", "story_new"},
+        )
         self.assertTrue(state.get("transaction_id"))
         self.assertEqual(local_api.SYNC_PROGRESS["sync_status"], "completed")
         self.assertFalse(local_api.SYNC_JOURNAL_FILE.exists())
         self.assertEqual(list(self.root.glob(".library.backup-*")), [])
+
+    def test_partial_update_preserves_existing_story_directory(self):
+        old_audio = self.library / "old_story" / "audio" / "old.mp3"
+        old_audio.parent.mkdir(parents=True)
+        old_audio.write_bytes(b"old")
+
+        with patch.object(local_api, "download_file", side_effect=self.fake_download):
+            local_api.sync_worker(
+                self.payload,
+                "00000000-0000-4000-8000-000000000001",
+            )
+
+        self.assertEqual(old_audio.read_bytes(), b"old")
+        self.assertTrue((self.library / "story_new" / "audio" / "story.mp3").is_file())
+
+    def test_explicit_deletion_removes_only_requested_story(self):
+        old_audio = self.library / "old_story" / "audio" / "old.mp3"
+        keep_audio = self.library / "keep_story" / "audio" / "keep.mp3"
+        old_audio.parent.mkdir(parents=True)
+        keep_audio.parent.mkdir(parents=True)
+        old_audio.write_bytes(b"old")
+        keep_audio.write_bytes(b"keep")
+
+        local_api.atomic_json(
+            local_api.SYNC_FILE,
+            {
+                "sync_version": 6,
+                "stories": [
+                    {"id": "old_story"},
+                    {"id": "keep_story"},
+                ],
+            },
+        )
+
+        payload = dict(self.payload)
+        payload["deleted_story_ids"] = ["old_story"]
+
+        with patch.object(local_api, "download_file", side_effect=self.fake_download):
+            local_api.sync_worker(
+                payload,
+                "00000000-0000-4000-8000-000000000001",
+            )
+
+        self.assertFalse((self.library / "old_story").exists())
+        self.assertEqual(keep_audio.read_bytes(), b"keep")
+        self.assertTrue((self.library / "story_new" / "audio" / "story.mp3").is_file())
+
+        state = local_api.read_json(local_api.SYNC_FILE, {})
+        saved_ids = {str(item["id"]) for item in state["stories"]}
+        self.assertNotIn("old_story", saved_ids)
+        self.assertIn("keep_story", saved_ids)
+        self.assertIn("story_new", saved_ids)
+
+    def test_updated_story_replaces_its_previous_directory(self):
+        previous_file = self.library / "story_new" / "audio" / "obsolete.mp3"
+        previous_file.parent.mkdir(parents=True)
+        previous_file.write_bytes(b"obsolete")
+
+        with patch.object(local_api, "download_file", side_effect=self.fake_download):
+            local_api.sync_worker(
+                self.payload,
+                "00000000-0000-4000-8000-000000000001",
+            )
+
+        self.assertFalse(previous_file.exists())
+        self.assertEqual(
+            (self.library / "story_new" / "audio" / "story.mp3").read_bytes(),
+            b"test",
+        )
 
     def test_cleanup_failure_does_not_mark_committed_sync_failed(self):
         self.library.mkdir()
@@ -476,6 +553,78 @@ class SyncWorkerTests(unittest.TestCase):
         self.assertEqual(local_api.SYNC_PROGRESS["sync_status"], "completed")
         self.assertTrue(local_api.SYNC_JOURNAL_FILE.exists())
         self.assertEqual(len(list(self.root.glob(".library.backup-*"))), 1)
+
+
+    def test_sync_state_never_persists_temporary_download_urls(self):
+        old_story = {
+            "id": "old_story",
+            "title": "Old Story",
+            "download_url": "https://example.invalid/old-signed",
+            "tree_url": "https://example.invalid/old-tree-signed",
+            "files": [{
+                "path": "audio/old.mp3",
+                "download_url": "https://example.invalid/old-audio-signed",
+                "size_bytes": 4,
+            }],
+        }
+        local_api.atomic_json(
+            local_api.SYNC_FILE,
+            {"sync_version": 6, "stories": [old_story]},
+        )
+
+        incoming = {
+            "sync_version": 7,
+            "stories": [{
+                "id": "story_new",
+                "title": "New Story",
+                "version": 12,
+                "download_url": "https://example.invalid/story-signed",
+                "tree_url": "https://example.invalid/tree-signed",
+                "files": [{
+                    "path": "audio/story.mp3",
+                    "download_url": "https://example.invalid/audio-signed",
+                    "size_bytes": 4,
+                    "sha256": "a" * 64,
+                    "mime_type": "audio/mpeg",
+                }],
+                "tree": {
+                    "id": "new-story",
+                    "title": "New Story",
+                    "rootNodeId": "start",
+                    "nodes": {
+                        "start": {
+                            "id": "start",
+                            "choices": [],
+                        },
+                    },
+                },
+            }],
+        }
+
+        with patch.object(
+            local_api, "download_file", side_effect=self.fake_download
+        ):
+            local_api.sync_worker(
+                incoming,
+                "00000000-0000-4000-8000-000000000001",
+            )
+
+        state_text = local_api.SYNC_FILE.read_text(encoding="utf-8")
+        state = json.loads(state_text)
+
+        self.assertNotIn("download_url", state_text)
+        self.assertNotIn("tree_url", state_text)
+        self.assertEqual(
+            {str(item["id"]) for item in state["stories"]},
+            {"old_story", "story_new"},
+        )
+
+        new_story = next(
+            item for item in state["stories"]
+            if item["id"] == "story_new"
+        )
+        self.assertEqual(new_story["files"][0]["sha256"], "a" * 64)
+        self.assertEqual(new_story["tree"]["rootNodeId"], "start")
 
 
 class SetupResetSafetyTests(unittest.TestCase):

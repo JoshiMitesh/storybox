@@ -4,8 +4,6 @@ from pathlib import Path
 from threading import Event, Thread
 
 BASE = Path("/home/admin")
-CATALOG = BASE / "story-library.json"
-STORIES_DIR = BASE / "stories"
 PROMPTS_DIR = BASE / "story-prompts"
 LIBRARY_DIR = BASE / ".local" / "share" / "storybox" / "library"
 WELCOME_PROMPT = PROMPTS_DIR / "welcome.wav"
@@ -63,23 +61,6 @@ def safe_branch_audio(story_dir, relative_path):
 
 def stories():
     result = []
-
-    # Keep the existing catalog and its original order.
-    try:
-        catalog = json.loads(CATALOG.read_text())
-        if isinstance(catalog, list):
-            for item in catalog:
-                if not isinstance(item, dict):
-                    continue
-                filename = item.get("filename")
-                if isinstance(filename, str):
-                    path = STORIES_DIR / filename
-                    if path.is_file():
-                        legacy = dict(item)
-                        legacy["_kind"] = "legacy"
-                        result.append(legacy)
-    except Exception as exc:
-        print(f"Legacy story catalog warning: {exc}", flush=True)
 
     # Discover installed branching stories. No image files are read or used.
     try:
@@ -230,10 +211,7 @@ def speak_text(message):
 
 def announce(items):
     item = items[selected_story]
-    if item.get("_kind") == "branching":
-        speak_text(item.get("title", "Story"))
-    else:
-        play(PROMPTS_DIR / item["prompt"])
+    speak_text(item.get("title", "Story"))
 
 
 def play_branch_node(item, node_id):
@@ -278,17 +256,11 @@ def start_selected(items):
     global mode, selected_node_id, selected_choice_index
 
     item = items[selected_story]
-
-    if item.get("_kind") == "branching":
-        root_id = item["_tree"]["rootNodeId"]
-        selected_node_id = root_id
-        selected_choice_index = 0
-        mode = "branching"
-        play_branch_node(item, root_id)
-    else:
-        selected_node_id = None
-        mode = "playing"
-        play(STORIES_DIR / item["filename"])
+    root_id = item["_tree"]["rootNodeId"]
+    selected_node_id = root_id
+    selected_choice_index = 0
+    mode = "branching"
+    play_branch_node(item, root_id)
 
 
 def handle(action):

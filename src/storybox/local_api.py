@@ -1227,6 +1227,44 @@ def recover_sync_transaction():
     return True
 
 
+
+def sanitize_story_metadata(story):
+    """Keep stable story metadata; never persist temporary download URLs."""
+    if not isinstance(story, dict):
+        raise APIError("sync_state_invalid", "Story metadata must be an object", 500)
+
+    story_fields = (
+        "id", "title", "version", "filename", "format",
+        "language", "status", "tree",
+    )
+    file_fields = (
+        "path", "filename", "size_bytes", "sha256",
+        "duration_ms", "mime_type", "node_id", "role",
+    )
+
+    result = {
+        key: story[key]
+        for key in story_fields
+        if key in story
+    }
+
+    files = story.get("files", [])
+    if not isinstance(files, list):
+        raise APIError("sync_state_invalid", "Story file metadata must be an array", 500)
+
+    result["files"] = [
+        {
+            key: item[key]
+            for key in file_fields
+            if key in item
+        }
+        for item in files
+        if isinstance(item, dict)
+    ]
+
+    return result
+
+
 def sync_worker(payload, transaction_id):
     global SYNC_PROGRESS
 
@@ -1257,6 +1295,18 @@ def sync_worker(payload, transaction_id):
 
         stage_dir.mkdir(mode=0o700)
 
+        # Preserve the existing library when the cloud response is a delta.
+        if LIBRARY_DIR.exists():
+            for root, directories, files in os.walk(LIBRARY_DIR, followlinks=False):
+                for name in directories + files:
+                    if (Path(root) / name).is_symlink():
+                        raise APIError(
+                            "invalid_library",
+                            "Story library must not contain symlinks",
+                            500,
+                        )
+            shutil.copytree(LIBRARY_DIR, stage_dir, dirs_exist_ok=True)
+
         for story in stories:
             story_id = str(story["id"])
             item = {"id": story["id"], "status": "downloading", "error": None}
@@ -1277,6 +1327,13 @@ def sync_worker(payload, transaction_id):
 
             try:
                 story_dir = stage_dir / story_id
+                if story_dir.is_symlink():
+                    raise APIError("invalid_library", "Story directory must not be a symlink", 500)
+                if story_dir.exists():
+                    if not story_dir.is_dir():
+                        raise APIError("invalid_library", "Story path is not a directory", 500)
+                    shutil.rmtree(story_dir)
+
                 for file_info in normalize_story_files(story):
                     relative = safe_relative_path(
                         file_info.get("path") or file_info.get("filename")
@@ -1308,6 +1365,16 @@ def sync_worker(payload, transaction_id):
                             current[index] = dict(item)
                             break
                     persist_sync_progress()
+
+        deleted_ids = [str(item) for item in payload.get("deleted_story_ids", [])]
+        for deleted_id in deleted_ids:
+            deleted_dir = stage_dir / deleted_id
+            if deleted_dir.is_symlink():
+                raise APIError("invalid_library", "Deleted story path must not be a symlink", 500)
+            if deleted_dir.exists():
+                if not deleted_dir.is_dir():
+                    raise APIError("invalid_library", "Deleted story path is not a directory", 500)
+                shutil.rmtree(deleted_dir)
 
         had_library = LIBRARY_DIR.exists()
         journal = {
@@ -1345,9 +1412,30 @@ def sync_worker(payload, transaction_id):
         journal["phase"] = "library_activated"
         atomic_json(SYNC_JOURNAL_FILE, journal)
 
+        previous_state = read_json(SYNC_FILE, {"stories": []})
+        if not isinstance(previous_state, dict):
+            raise APIError("sync_state_invalid", "Existing sync state is invalid", 500)
+
+        previous_stories = previous_state.get("stories", [])
+        if not isinstance(previous_stories, list):
+            raise APIError("sync_state_invalid", "Existing sync story metadata is invalid", 500)
+
+        merged_stories = {}
+        for previous_story in previous_stories:
+            if isinstance(previous_story, dict) and previous_story.get("id") is not None:
+                clean_story = sanitize_story_metadata(previous_story)
+                merged_stories[str(clean_story["id"])] = clean_story
+
+        for deleted_id in deleted_ids:
+            merged_stories.pop(deleted_id, None)
+
+        for story in stories:
+            clean_story = sanitize_story_metadata(story)
+            merged_stories[str(clean_story["id"])] = clean_story
+
         state = {
             "sync_version": version,
-            "stories": stories,
+            "stories": list(merged_stories.values()),
             "updated_at": int(time.time()),
             "transaction_id": transaction_id,
         }
@@ -1399,7 +1487,7 @@ def sync_worker(payload, transaction_id):
             and state.get("transaction_id") == transaction_id
         )
 
-        error_message = None if committed else str(exc)
+        error_message = None if committed else "Story sync failed; sensitive request details were omitted"
         if state_read_error:
             error_message = (
                 f"{error_message}; sync state could not be read: {state_read_error}"
@@ -1729,10 +1817,25 @@ class StoryBoxAPIHandler(BaseHTTPRequestHandler):
         if method == "PUT" and path == "/device/settings":
             return 200, apply_settings(self.read_body())
         if method == "POST" and path == "/device/sync":
-            return 202, start_sync(self.read_body())
+            # Consume legacy request bodies, but always fetch the authoritative
+            # manifest from Solufy instead of trusting a caller-supplied snapshot.
+            if int(self.headers.get("Content-Length", "0")) > 0:
+                self.read_body()
+
+            from storybox.cloud_sync import start_cloud_sync
+
+            try:
+                return 202, start_cloud_sync()
+            except RuntimeError as exc:
+                raise APIError("sync_in_progress", str(exc), 409) from None
+
         if method == "GET" and path == "/device/sync/progress":
+            from storybox.cloud_sync import get_cloud_sync_status
+
             with STATE_LOCK:
-                return 200, dict(SYNC_PROGRESS)
+                progress = dict(SYNC_PROGRESS)
+            progress["cloud_sync"] = get_cloud_sync_status()
+            return 200, progress
         if method == "GET" and path == "/device/status":
             return 200, get_status()
         if method == "POST" and path == "/device/reset":
