@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
-import json, os, re, socket, subprocess, sys, tempfile, time, wave
+import hashlib, json, os, re, socket, subprocess, sys, tempfile, time, wave
 from pathlib import Path
 from threading import Event, Thread
 
 BASE = Path("/home/admin")
+TTS_CACHE_DIR = Path("/opt/storybox/data/tts_cache")
 PROMPTS_DIR = BASE / "story-prompts"
 LIBRARY_DIR = BASE / ".local" / "share" / "storybox" / "library"
 WELCOME_PROMPT = PROMPTS_DIR / "welcome.wav"
@@ -34,7 +35,6 @@ QUADRATURE = {
 selected_story, mode = 0, "menu"
 selected_node_id = None
 selected_choice_index = 0
-TTS_FILES = []
 PROMPT_CACHE = {}  # Up to 20 recently used spoken prompts
 PROMPT_BUSY_UNTIL = 0.0
 
@@ -129,32 +129,29 @@ def send(command):
 def play(path):
     send(["loadfile",str(path),"replace"]); send(["set_property","pause",False])
 
-def speak_text(message):
-    """Generate or reuse a locally cached Piper spoken prompt."""
-    global PROMPT_BUSY_UNTIL
+def get_persistent_prompt(message):
+    """Load a saved Piper WAV or generate it once and save it permanently."""
+    TTS_CACHE_DIR.mkdir(parents=True, exist_ok=True)
 
-    if not message:
-        return
+    filename = hashlib.sha256(message.encode("utf-8")).hexdigest() + ".wav"
+    cache_path = TTS_CACHE_DIR / filename
 
-    message = str(message).strip()
-    if not message:
-        return
+    if cache_path.is_file():
+        try:
+            with wave.open(str(cache_path), "rb") as audio:
+                duration = audio.getnframes() / audio.getframerate()
+            if duration > 0:
+                return str(cache_path), duration
+        except Exception:
+            print(f"Invalid cached prompt; regenerating: {message}", flush=True)
+            try:
+                cache_path.unlink()
+            except FileNotFoundError:
+                pass
 
-    cached = PROMPT_CACHE.get(message)
-
-    if cached:
-        filename, duration = cached
-        if os.path.isfile(filename):
-            play(filename)
-            PROMPT_BUSY_UNTIL = time.monotonic() + duration + 0.25
-            print(
-                f"Piper prompt cache hit; duration={duration:.2f}s",
-                flush=True,
-            )
-            return
-        PROMPT_CACHE.pop(message, None)
-
-    fd, filename = tempfile.mkstemp(prefix="storybox-", suffix=".wav")
+    fd, temporary_file = tempfile.mkstemp(
+        prefix=".tmp-", suffix=".wav", dir=str(TTS_CACHE_DIR)
+    )
     os.close(fd)
 
     try:
@@ -169,7 +166,7 @@ def speak_text(message):
                 "--model",
                 "/opt/piper/models/en_US-lessac-medium.onnx",
                 "--output_file",
-                filename,
+                temporary_file,
             ],
             input=message + "\n",
             text=True,
@@ -180,34 +177,99 @@ def speak_text(message):
             timeout=120,
         )
 
-        with wave.open(filename, "rb") as audio:
+        with wave.open(temporary_file, "rb") as audio:
             duration = audio.getnframes() / audio.getframerate()
 
-        TTS_FILES.append(filename)
-        PROMPT_CACHE[message] = (filename, duration)
+        if duration <= 0:
+            raise ValueError("Generated WAV has zero duration")
 
-        if len(PROMPT_CACHE) > 20:
-            PROMPT_CACHE.pop(next(iter(PROMPT_CACHE)))
-
-        play(filename)
-        PROMPT_BUSY_UNTIL = time.monotonic() + duration + 0.25
-
-        print(
-            f"Piper prompt generated; duration={duration:.2f}s",
-            flush=True,
-        )
+        os.replace(temporary_file, cache_path)
+        return str(cache_path), duration
 
     except Exception:
         try:
-            os.unlink(filename)
+            os.unlink(temporary_file)
         except FileNotFoundError:
             pass
         raise
 
 
+def speak_text(message):
+    """Play a prompt from the persistent Piper audio cache."""
+    global PROMPT_BUSY_UNTIL
 
+    if not message:
+        return
 
+    message = str(message).strip()
+    if not message:
+        return
 
+    cached = PROMPT_CACHE.get(message)
+
+    if cached and os.path.isfile(cached[0]):
+        filename, duration = cached
+    else:
+        filename, duration = get_persistent_prompt(message)
+        PROMPT_CACHE[message] = (filename, duration)
+
+    play(filename)
+    PROMPT_BUSY_UNTIL = time.monotonic() + duration + 0.25
+
+    print(
+        f"Piper prompt ready; duration={duration:.2f}s",
+        flush=True,
+    )
+
+def preload_story_titles(items):
+    """Load or generate all story and branching-node announcement audio."""
+    TTS_CACHE_DIR.mkdir(parents=True, exist_ok=True)
+
+    titles = []
+    seen = set()
+
+    def add_title(value):
+        title = str(value or "").strip()
+        if title and title not in seen:
+            seen.add(title)
+            titles.append(title)
+
+    for item in items:
+        add_title(item.get("title") or "Story")
+
+        tree = item.get("_tree", {})
+        nodes = tree.get("nodes", {})
+
+        if isinstance(nodes, dict):
+            for node in nodes.values():
+                if isinstance(node, dict):
+                    add_title(node.get("title"))
+
+    print(f"Checking {len(titles)} story and node titles...", flush=True)
+
+    for title in titles:
+        try:
+            filename = hashlib.sha256(
+                title.encode("utf-8")
+            ).hexdigest() + ".wav"
+            cache_path = TTS_CACHE_DIR / filename
+
+            was_cached = cache_path.is_file()
+            audio_file, duration = get_persistent_prompt(title)
+            PROMPT_CACHE[title] = (audio_file, duration)
+
+            if was_cached:
+                print(f"Loaded cached title: {title}", flush=True)
+            else:
+                print(f"Preloaded title: {title}", flush=True)
+
+        except Exception as exc:
+            print(f"Title preload failed: {title}: {exc}", flush=True)
+
+    print(
+        f"Title preload complete: {len(PROMPT_CACHE)} cached prompts.",
+        flush=True,
+    )
 
 def announce(items):
     item = items[selected_story]
@@ -277,7 +339,17 @@ def handle(action):
 
     print(f"Button: {action}", flush=True)
 
-    if time.monotonic() < PROMPT_BUSY_UNTIL:
+    rotary_actions = (
+        "next",
+        "previous",
+        "branch_clockwise",
+        "branch_anticlockwise",
+    )
+
+    if (
+        time.monotonic() < PROMPT_BUSY_UNTIL
+        and action not in rotary_actions
+    ):
         print("Prompt is still playing; input ignored.", flush=True)
         return
 
@@ -292,6 +364,23 @@ def handle(action):
         tree = item["_tree"]
         node = tree["nodes"][selected_node_id]
         choices = node.get("choices", [])
+
+        if action in ("branch_clockwise", "branch_anticlockwise"):
+            if not choices:
+                return
+
+            target_index = 1 if action == "branch_clockwise" else 0
+            target_index = min(target_index, len(choices) - 1)
+
+            if selected_choice_index != target_index:
+                selected_choice_index = target_index
+                print(
+                    f"Branch choice {selected_choice_index + 1}/"
+                    f"{len(choices)}",
+                    flush=True,
+                )
+                announce_branch_choice(item)
+            return
 
         if action in ("next", "previous"):
             if not choices:
@@ -541,51 +630,110 @@ def main():
     # HW-040 channels idle high with the requested pull-ups.
     encoder_state = 0b11
     encoder_steps = 0
-    if WELCOME_PROMPT.exists(): play(WELCOME_PROMPT)
+    encoder_click_count = 0
+    encoder_direction = 0
+    encoder_lockout_until = 0.0
+
+    # Prepare every story title before accepting rotary input.
+    preload_items = stories()
+    preload_story_titles(preload_items)
+    print("All story-title preload attempts finished.", flush=True)
+
+    if WELCOME_PROMPT.exists():
+        play(WELCOME_PROMPT)
+
     try:
         for output in gpio.stdout:
-            match=pattern.search(output)
-            if not match: continue
-            edge=match.group(1)
-            line=int(match.group(2))
-            now=time.monotonic()
+            match = pattern.search(output)
+            if not match:
+                continue
+
+            edge = match.group(1)
+            line = int(match.group(2))
+            now = time.monotonic()
+
             if line in BUTTONS:
                 # Existing pushbuttons remain active-low; ignore their rising edges.
-                if edge != "falling": continue
-                if now-last_press[line]>=DEBOUNCE_SECONDS:
-                    last_press[line]=now
+                if edge != "falling":
+                    continue
+                if now - last_press[line] >= DEBOUNCE_SECONDS:
+                    last_press[line] = now
                     try:
                         handle(BUTTONS[line])
                     except Exception as exc:
                         print(f"Button handler failed: {exc}", flush=True)
+
             elif line in ENCODER_LINES:
-                # Decode both channels together; one complete quadrature cycle is one click.
-                previous_state=encoder_state
-                level=1 if edge=="rising" else 0
-                if line==ENCODER_CLK:
-                    encoder_state=(encoder_state & 0b01) | (level << 1)
+                previous_state = encoder_state
+                level = 1 if edge == "rising" else 0
+
+                if line == ENCODER_CLK:
+                    encoder_state = (encoder_state & 0b01) | (level << 1)
                 else:
-                    encoder_state=(encoder_state & 0b10) | level
-                step=QUADRATURE.get((previous_state,encoder_state),0)
+                    encoder_state = (encoder_state & 0b10) | level
+
+                step = QUADRATURE.get((previous_state, encoder_state), 0)
+
+                # Always update the physical state, but discard movement during lockout.
+                if now < encoder_lockout_until:
+                    encoder_steps = 0
+                    encoder_click_count = 0
+                    encoder_direction = 0
+                    continue
+
                 if step:
                     encoder_steps += step
                 elif previous_state != encoder_state:
-                    # Ignore invalid two-bit jumps caused by contact bounce or missed edges.
-                    encoder_steps=0
-                if encoder_steps >= 10:
-                    encoder_steps=0
-                    try:
-                        print("Rotary encoder: next",flush=True)
-                        handle("next")
-                    except Exception as exc:
-                        print(f"Encoder handler failed: {exc}",flush=True)
-                elif encoder_steps <= -10:
-                    encoder_steps=0
-                    try:
-                        print("Rotary encoder: previous",flush=True)
-                        handle("previous")
-                    except Exception as exc:
-                        print(f"Encoder handler failed: {exc}",flush=True)
+                    # Ignore invalid two-bit jumps caused by bounce or missed edges.
+                    encoder_steps = 0
+
+                completed_direction = 0
+
+                if encoder_steps >= 4:
+                    completed_direction = 1
+                    encoder_steps = 0
+                elif encoder_steps <= -4:
+                    completed_direction = -1
+                    encoder_steps = 0
+
+                if completed_direction:
+                    if completed_direction != encoder_direction:
+                        encoder_direction = completed_direction
+                        encoder_click_count = 1
+                    else:
+                        encoder_click_count += 1
+
+                    print(
+                        f"Rotary detent: direction={encoder_direction}, "
+                        f"count={encoder_click_count}/2",
+                        flush=True,
+                    )
+
+                    if encoder_click_count >= 2:
+                        direction = encoder_direction
+                        encoder_click_count = 0
+                        encoder_direction = 0
+                        encoder_steps = 0
+
+                        if mode == "branching":
+                            action = (
+                                "branch_clockwise"
+                                if direction > 0
+                                else "branch_anticlockwise"
+                            )
+                        else:
+                            action = "next" if direction > 0 else "previous"
+
+                        try:
+                            print(f"Rotary encoder: {action}", flush=True)
+                            handle(action)
+                        except Exception as exc:
+                            print(f"Encoder handler failed: {exc}", flush=True)
+                        finally:
+                            # Wait for the spoken announcement to finish, then 1 extra second.
+                            encoder_lockout_until = (
+                                max(time.monotonic(), PROMPT_BUSY_UNTIL) + 1.0
+                            )
     finally:
         pot_stop.set()
         pot_thread.join(timeout=3)
@@ -602,13 +750,5 @@ def main():
         except subprocess.TimeoutExpired:
             mpv.kill()
             mpv.wait()
-
-        for filename in TTS_FILES:
-            try:
-                os.unlink(filename)
-            except FileNotFoundError:
-                pass
-            except OSError as exc:
-                print(f"TTS cleanup warning: {exc}", flush=True)
 
 if __name__=="__main__": main()
