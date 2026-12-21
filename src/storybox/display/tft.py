@@ -81,8 +81,10 @@ class TFTDisplay:
             )
             for bit, pin in enumerate(DATA)
         }
+        # Combine the data setup and WR-low edge in one GPIO ioctl.
+        # This reduces each byte from three GPIO operations to two.
+        values[WR] = self._Value.INACTIVE
         self._request.set_values(values)
-        self._set(WR, self._Value.INACTIVE)
         self._set(WR, self._Value.ACTIVE)
 
     def _command(self, command, data=None):
@@ -244,22 +246,58 @@ class TFTDisplay:
         )
         self._present(image)
 
-    def show_menu(self, title, index, total):
+    def show_menu(self, titles, index):
+        """Render a scrollable story list with a blue selected-row highlight."""
         image, draw = self._base_frame("Your library")
-        draw.rounded_rectangle((18, 91, 302, 190), radius=12, fill=PANEL)
-
-        lines = self._wrap(draw, title, self._font(22, True), 246)
-        y = 111
-        for line in lines[:2]:
-            draw.text((34, y), line, font=self._font(22, True), fill=WHITE)
-            y += 30
-
-        count = f"STORY {index + 1:02d} / {total:02d}"
-        draw.text((34, 165), count, font=self._font(12, True), fill=CYAN)
         draw.text(
-            (20, 207), "TURN KNOB  •  OK TO PLAY  •  HOME",
+            (20, 68), f"{len(titles)} STORIES",
             font=self._font(10, True), fill=MUTED,
         )
+
+        row_top = 88
+        row_height = 27
+        visible_rows = 5
+        total = len(titles)
+        selected = max(0, min(int(index), total - 1)) if total else 0
+        first = max(0, min(selected - visible_rows // 2, total - visible_rows))
+        first = max(0, first)
+
+        for row in range(min(visible_rows, max(0, total - first))):
+            item_index = first + row
+            y = row_top + row * row_height
+            is_selected = item_index == selected
+
+            if is_selected:
+                draw.rounded_rectangle(
+                    (17, y, 303, y + 24),
+                    radius=5,
+                    fill=(20, 91, 190),
+                )
+                text_color = WHITE
+                marker_color = (190, 225, 255)
+            else:
+                text_color = MUTED
+                marker_color = (75, 103, 133)
+
+            draw.text(
+                (25, y + 5), ">" if is_selected else " ",
+                font=self._font(12, True), fill=marker_color,
+            )
+            title = str(titles[item_index] or "Untitled")
+            max_width = 248
+            font = self._font(12, is_selected)
+            while title and draw.textbbox((0, 0), title, font=font)[2] > max_width:
+                title = title[:-2].rstrip() + "…"
+            draw.text((43, y + 5), title, font=font, fill=text_color)
+
+        if total:
+            draw.text(
+                (20, 229), f"{selected + 1} / {total}  •  NEXT / PREVIOUS",
+                font=self._font(9, True), fill=CYAN,
+            )
+        else:
+            draw.text((20, 120), "No stories found", font=self._font(16, True), fill=WHITE)
+
         self._present(image)
 
     def show_branching(self, story_title, node_title, choices, selected):
