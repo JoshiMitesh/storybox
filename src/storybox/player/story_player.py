@@ -3,6 +3,14 @@ import hashlib, json, os, re, socket, subprocess, sys, tempfile, time, wave
 from pathlib import Path
 from threading import Event, Thread
 
+# The TFT is optional: a display or GPIO failure must never stop audio playback.
+try:
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+    from storybox.display import TFTDisplay
+except Exception as exc:
+    TFTDisplay = None
+    print(f"TFT module unavailable; continuing without display: {exc}", flush=True)
+
 BASE = Path("/home/admin")
 TTS_CACHE_DIR = Path("/opt/storybox/data/tts_cache")
 PROMPTS_DIR = BASE / "story-prompts"
@@ -37,6 +45,7 @@ selected_node_id = None
 selected_choice_index = 0
 PROMPT_CACHE = {}  # Up to 20 recently used spoken prompts
 PROMPT_BUSY_UNTIL = 0.0
+tft_display = None
 
 
 def safe_branch_audio(story_dir, relative_path):
@@ -325,7 +334,7 @@ def start_selected(items):
     play_branch_node(item, root_id)
 
 
-def handle(action):
+def _handle_action(action):
     global selected_story, mode
     global selected_node_id, selected_choice_index
     global PROMPT_BUSY_UNTIL
@@ -433,6 +442,65 @@ def handle(action):
 
     elif action == "play_pause":
         start_selected(items) if mode == "menu" else send(["cycle", "pause"])
+
+
+def refresh_display():
+    """Render the current player state; disable the TFT on any display error."""
+    global tft_display
+
+    if tft_display is None:
+        return
+
+    try:
+        items = stories()
+        if not items:
+            tft_display.show_empty()
+            return
+
+        current = min(selected_story, len(items) - 1)
+        item = items[current]
+
+        if mode == "branching" and item.get("_kind") == "branching":
+            tree = item.get("_tree", {})
+            nodes = tree.get("nodes", {})
+            node = nodes.get(selected_node_id, {})
+            choices = node.get("choices", []) if isinstance(node, dict) else []
+            labels = []
+            for choice in choices:
+                target = nodes.get(choice.get("targetNodeId"), {})
+                labels.append(
+                    str(target.get("title") or "Continue")
+                    if isinstance(target, dict) else "Continue"
+                )
+
+            tft_display.show_branching(
+                item.get("title", "Story"),
+                node.get("title", "Playing"),
+                labels,
+                selected_choice_index,
+            )
+        else:
+            tft_display.show_menu(
+                item.get("title", "Story"),
+                current,
+                len(items),
+            )
+    except Exception as exc:
+        print(f"TFT update failed; disabling display: {exc}", flush=True)
+        try:
+            tft_display.close()
+        except Exception:
+            pass
+        tft_display = None
+
+
+def handle(action):
+    """Keep navigation logic unchanged and refresh the optional display."""
+    try:
+        _handle_action(action)
+    finally:
+        refresh_display()
+
 
 def potentiometer_volume_loop(stop_event):
     """Read the ADS1115 potentiometer and recover automatically from I2C errors."""
@@ -613,6 +681,15 @@ def main():
         time.sleep(.1)
     else: sys.exit("MPV socket failed")
 
+    global tft_display
+    if TFTDisplay is not None:
+        try:
+            tft_display = TFTDisplay()
+            print("TFT display initialized: 320x240 landscape.", flush=True)
+        except Exception as exc:
+            tft_display = None
+            print(f"TFT initialization failed; audio remains available: {exc}", flush=True)
+
     pot_stop = Event()
     pot_thread = Thread(
         target=potentiometer_volume_loop,
@@ -638,6 +715,7 @@ def main():
     preload_items = stories()
     preload_story_titles(preload_items)
     print("All story-title preload attempts finished.", flush=True)
+    refresh_display()
 
     if WELCOME_PROMPT.exists():
         play(WELCOME_PROMPT)
@@ -743,6 +821,12 @@ def main():
         except subprocess.TimeoutExpired:
             gpio.kill()
             gpio.wait()
+
+        if tft_display is not None:
+            try:
+                tft_display.close()
+            except Exception as exc:
+                print(f"TFT shutdown warning: {exc}", flush=True)
 
         mpv.terminate()
         try:
