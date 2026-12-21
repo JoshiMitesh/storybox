@@ -481,9 +481,8 @@ def refresh_display():
             )
         else:
             tft_display.show_menu(
-                item.get("title", "Story"),
+                [entry.get("title", "Story") for entry in items],
                 current,
-                len(items),
             )
     except Exception as exc:
         print(f"TFT update failed; disabling display: {exc}", flush=True)
