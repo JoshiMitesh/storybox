@@ -43,3 +43,7 @@ htmlcov/
 build/
 dist/
 *.egg-info/
+
+# Native TFT build artifacts
+native/tft/*.so
+native/tft/test_tft

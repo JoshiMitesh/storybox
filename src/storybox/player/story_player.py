@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 import hashlib, json, os, re, socket, subprocess, sys, tempfile, time, wave
 from pathlib import Path
-from threading import Event, Thread
+from threading import Event, Lock, Thread
 
 # The TFT is optional: a display or GPIO failure must never stop audio playback.
 try:
@@ -46,6 +46,20 @@ selected_choice_index = 0
 PROMPT_CACHE = {}  # Up to 20 recently used spoken prompts
 PROMPT_BUSY_UNTIL = 0.0
 tft_display = None
+display_lock = Lock()
+node_audio_finished = False
+
+
+def get_child_name():
+    """Read the child name configured through device setup."""
+    setup_file = BASE / ".local" / "share" / "storybox" / "setup.json"
+    try:
+        setup = json.loads(setup_file.read_text(encoding="utf-8"))
+        if isinstance(setup, dict):
+            return str(setup.get("child_name") or "").strip()
+    except (OSError, ValueError, TypeError):
+        pass
+    return ""
 
 
 def safe_branch_audio(story_dir, relative_path):
@@ -129,7 +143,7 @@ def start_mpv():
     except FileNotFoundError: pass
     return subprocess.Popen(["mpv","--idle=yes","--really-quiet","--no-video","--no-audio-display",
         "--ao=alsa","--audio-device=alsa/plughw:0,0","--input-ipc-server="+MPV_SOCKET,
-        "--volume=70","--keep-open=yes","--force-window=no"])
+        "--volume=50","--keep-open=yes","--force-window=no"])
 def send(command):
     with socket.socket(socket.AF_UNIX,socket.SOCK_STREAM) as client:
         client.settimeout(2); client.connect(MPV_SOCKET)
@@ -137,6 +151,57 @@ def send(command):
         while not client.recv(4096).endswith(b"\n"): pass
 def play(path):
     send(["loadfile",str(path),"replace"]); send(["set_property","pause",False])
+
+
+def get_mpv_status():
+    """Read MPV playback properties through its JSON IPC socket."""
+    properties = ("time-pos", "duration", "pause", "eof-reached")
+    result = {}
+    pending = set(range(1, len(properties) + 1))
+    deadline = time.monotonic() + 0.5
+    buffer = b""
+
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
+            client.settimeout(0.1)
+            client.connect(MPV_SOCKET)
+
+            for request_id, name in enumerate(properties, 1):
+                request = {
+                    "command": ["get_property", name],
+                    "request_id": request_id,
+                }
+                client.sendall((json.dumps(request) + "\n").encode())
+
+            while pending and time.monotonic() < deadline:
+                try:
+                    chunk = client.recv(4096)
+                    if not chunk:
+                        break
+                    buffer += chunk
+                except socket.timeout:
+                    continue
+
+                while b"\n" in buffer:
+                    line, buffer = buffer.split(b"\n", 1)
+                    try:
+                        response = json.loads(line)
+                    except (ValueError, UnicodeDecodeError):
+                        continue
+
+                    request_id = response.get("request_id")
+                    if request_id not in pending:
+                        continue
+
+                    pending.remove(request_id)
+                    if response.get("error") == "success":
+                        result[properties[request_id - 1]] = response.get("data")
+
+    except Exception:
+        pass
+
+    return result
+
 
 def get_persistent_prompt(message):
     """Load a saved Piper WAV or generate it once and save it permanently."""
@@ -286,7 +351,7 @@ def announce(items):
 
 
 def play_branch_node(item, node_id):
-    global selected_node_id, selected_choice_index
+    global selected_node_id, selected_choice_index, node_audio_finished
 
     tree = item["_tree"]
     node = tree["nodes"].get(node_id)
@@ -307,6 +372,7 @@ def play_branch_node(item, node_id):
         f"node={node_id}",
         flush=True,
     )
+    node_audio_finished = False
     play(audio)
 
 
@@ -444,9 +510,10 @@ def _handle_action(action):
         start_selected(items) if mode == "menu" else send(["cycle", "pause"])
 
 
-def refresh_display():
-    """Render the current player state; disable the TFT on any display error."""
-    global tft_display
+def _refresh_display_unlocked():
+    """Render library, playback progress, or branching choices."""
+    global tft_display, mode
+    global selected_node_id, selected_choice_index, node_audio_finished
 
     if tft_display is None:
         return
@@ -464,26 +531,55 @@ def refresh_display():
             tree = item.get("_tree", {})
             nodes = tree.get("nodes", {})
             node = nodes.get(selected_node_id, {})
-            choices = node.get("choices", []) if isinstance(node, dict) else []
-            labels = []
-            for choice in choices:
-                target = nodes.get(choice.get("targetNodeId"), {})
-                labels.append(
-                    str(target.get("title") or "Continue")
-                    if isinstance(target, dict) else "Continue"
-                )
+            if not isinstance(node, dict):
+                node = {}
 
-            tft_display.show_branching(
-                item.get("title", "Story"),
-                node.get("title", "Playing"),
-                labels,
-                selected_choice_index,
-            )
+            choices = node.get("choices", [])
+            if not isinstance(choices, list):
+                choices = []
+
+            status = get_mpv_status()
+            if status.get("eof-reached") is True:
+                node_audio_finished = True
+
+            if node_audio_finished:
+                if choices:
+                    labels = []
+                    for choice in choices:
+                        target = nodes.get(choice.get("targetNodeId"), {})
+                        labels.append(
+                            str(target.get("title") or "Continue")
+                            if isinstance(target, dict) else "Continue"
+                        )
+
+                    tft_display.show_branching(
+                        item.get("title", "Story"),
+                        node.get("title", "Playing"),
+                        labels,
+                        selected_choice_index,
+                    )
+                else:
+                    print("Final story audio finished; returning to library.", flush=True)
+                    mode = "menu"
+                    selected_node_id = None
+                    selected_choice_index = 0
+                    tft_display.show_menu(
+                        [entry.get("title", "Story") for entry in items],
+                        current,
+                    )
+            else:
+                tft_display.show_playback(
+                    item.get("title", "Story"),
+                    elapsed=status.get("time-pos") or 0,
+                    duration=status.get("duration") or 0,
+                    paused=bool(status.get("pause", False)),
+                )
         else:
             tft_display.show_menu(
                 [entry.get("title", "Story") for entry in items],
                 current,
             )
+
     except Exception as exc:
         print(f"TFT update failed; disabling display: {exc}", flush=True)
         try:
@@ -491,6 +587,18 @@ def refresh_display():
         except Exception:
             pass
         tft_display = None
+
+
+def refresh_display():
+    """Serialize TFT access from buttons and the refresh thread."""
+    with display_lock:
+        _refresh_display_unlocked()
+
+
+def display_refresh_loop(stop_event):
+    """Keep playback progress and audio-end transitions updated."""
+    while not stop_event.wait(0.5):
+        refresh_display()
 
 
 def handle(action):
@@ -595,7 +703,7 @@ def potentiometer_volume_loop(stop_event):
                     ) / (POT_RAW_MAX - POT_RAW_MIN)
 
                     position = max(0.0, min(1.0, position))
-                    volume = round(position * 100)
+                    volume = min(50, round(position * 50))
 
                     if pot_batch_count % 20 == 0:
                         print(
@@ -714,10 +822,40 @@ def main():
     preload_items = stories()
     preload_story_titles(preload_items)
     print("All story-title preload attempts finished.", flush=True)
-    refresh_display()
+
+    # Show the personalized welcome before opening the library.
+    if tft_display is not None:
+        try:
+            with display_lock:
+                tft_display.show_welcome(get_child_name())
+        except Exception as exc:
+            print(f"Welcome display failed: {exc}", flush=True)
 
     if WELCOME_PROMPT.exists():
         play(WELCOME_PROMPT)
+        # Keep the welcome screen visible while its audio prompt plays.
+        welcome_deadline = time.monotonic() + 20.0
+        while time.monotonic() < welcome_deadline:
+            if get_mpv_status().get("eof-reached") is True:
+                break
+            time.sleep(0.1)
+    else:
+        time.sleep(2.5)
+
+    # Transition to the existing library screen.
+    refresh_display()
+
+    display_stop = Event()
+    display_thread = None
+
+    if tft_display is not None:
+        display_thread = Thread(
+            target=display_refresh_loop,
+            args=(display_stop,),
+            name="storybox-tft-refresh",
+            daemon=True,
+        )
+        display_thread.start()
 
     try:
         for output in gpio.stdout:
@@ -812,6 +950,10 @@ def main():
                                 max(time.monotonic(), PROMPT_BUSY_UNTIL) + 1.0
                             )
     finally:
+        display_stop.set()
+        if display_thread is not None:
+            display_thread.join(timeout=2)
+
         pot_stop.set()
         pot_thread.join(timeout=3)
         gpio.terminate()

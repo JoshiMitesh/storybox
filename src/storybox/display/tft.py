@@ -5,7 +5,9 @@ compares each new frame with the previous one and writes only the changed
 rectangle, avoiding repeated full-screen transfers.
 """
 
+import ctypes
 import time
+from pathlib import Path
 
 from PIL import Image, ImageChops, ImageDraw, ImageFont
 
@@ -33,15 +35,51 @@ class TFTDisplay:
     """Small event-driven renderer for the tested 8-bit ILI9341 wiring."""
 
     def __init__(self):
+        self._chip = None
+        self._request = None
+        self._last_frame = None
+        self._closed = False
+        self._native_lib = None
+        self._native_handle = None
+        self._gpiod = None
+        self._Value = None
+
+        library_path = (
+            Path(__file__).resolve().parents[3]
+            / "native" / "tft" / "libstorybox_tft.so"
+        )
+
+        if library_path.is_file():
+            try:
+                library = ctypes.CDLL(str(library_path))
+                library.tft_open.argtypes = [ctypes.c_char_p]
+                library.tft_open.restype = ctypes.c_void_p
+                library.tft_write_rgb888.argtypes = [
+                    ctypes.c_void_p,
+                    ctypes.POINTER(ctypes.c_uint8),
+                    ctypes.c_int,
+                    ctypes.c_int,
+                    ctypes.c_int,
+                    ctypes.c_int,
+                    ctypes.c_int,
+                ]
+                library.tft_write_rgb888.restype = ctypes.c_int
+                library.tft_close.argtypes = [ctypes.c_void_p]
+                library.tft_close.restype = None
+
+                handle = library.tft_open(CHIP.encode())
+                if handle:
+                    self._native_lib = library
+                    self._native_handle = handle
+                    return
+            except (OSError, AttributeError):
+                pass
+
         import gpiod
         from gpiod.line import Direction, Value
 
         self._gpiod = gpiod
         self._Value = Value
-        self._chip = None
-        self._request = None
-        self._last_frame = None
-        self._closed = False
 
         settings = {
             pin: gpiod.LineSettings(
@@ -58,7 +96,6 @@ class TFTDisplay:
                 config=settings,
             )
 
-            # Idle levels match the confirmed standalone test.
             self._set(CS, Value.ACTIVE)
             self._set(WR, Value.ACTIVE)
             self._set(RD, Value.ACTIVE)
@@ -163,6 +200,26 @@ class TFTDisplay:
 
     def _write_region(self, image, x, y):
         width, height = image.size
+
+        if self._native_handle is not None:
+            rgb = image.convert("RGB")
+            raw = rgb.tobytes()
+            buffer_type = ctypes.c_uint8 * len(raw)
+            pixels = buffer_type.from_buffer_copy(raw)
+
+            result = self._native_lib.tft_write_rgb888(
+                self._native_handle,
+                pixels,
+                width,
+                height,
+                x,
+                y,
+                width * 3,
+            )
+            if result != 0:
+                raise RuntimeError("Native TFT frame transfer failed.")
+            return
+
         self._set_window(x, y, width, height)
 
         for red, green, blue in image.convert("RGB").getdata():
@@ -236,6 +293,49 @@ class TFTDisplay:
         self._write_region(frame.crop(bounds), left, top)
         self._last_frame = frame.copy()
 
+    def show_welcome(self, child_name=""):
+        """Render the personalized startup welcome screen."""
+        image = Image.new("RGB", (WIDTH, HEIGHT), BACKGROUND)
+        draw = ImageDraw.Draw(image)
+
+        draw.rounded_rectangle(
+            (18, 22, 302, 218), radius=16, fill=PANEL
+        )
+        heading = "STORYBOX"
+        heading_font = self._font(22, True)
+        heading_box = draw.textbbox((0, 0), heading, font=heading_font)
+        draw.text(
+            ((WIDTH - (heading_box[2] - heading_box[0])) // 2, 49),
+            heading, font=heading_font, fill=CYAN,
+        )
+
+        greeting = "Welcome,"
+        greeting_font = self._font(19, True)
+        greeting_box = draw.textbbox((0, 0), greeting, font=greeting_font)
+        draw.text(
+            ((WIDTH - (greeting_box[2] - greeting_box[0])) // 2, 99),
+            greeting, font=greeting_font, fill=MUTED,
+        )
+
+        name = str(child_name or "").strip()
+        if name:
+            name = name[:32]
+            name_font = self._font(25, True)
+            while name and draw.textbbox((0, 0), name, font=name_font)[2] > 270:
+                name = name[:-1].rstrip()
+            name += "!"
+        else:
+            name = "Little Explorer!"
+
+        name_font = self._font(25, True)
+        name_box = draw.textbbox((0, 0), name, font=name_font)
+        draw.text(
+            ((WIDTH - (name_box[2] - name_box[0])) // 2, 137),
+            name, font=name_font, fill=WHITE,
+        )
+
+        self._present(image)
+
     def show_empty(self, message="No stories found"):
         image, draw = self._base_frame("Library")
         draw.rounded_rectangle((18, 91, 302, 187), radius=12, fill=PANEL)
@@ -249,9 +349,16 @@ class TFTDisplay:
     def show_menu(self, titles, index):
         """Render a scrollable story list with a blue selected-row highlight."""
         image, draw = self._base_frame("Your library")
+        count_text = f"{len(titles)} STORIES"
+        count_font = self._font(10, True)
+        count_width = draw.textbbox(
+            (0, 0), count_text, font=count_font
+        )[2]
         draw.text(
-            (20, 68), f"{len(titles)} STORIES",
-            font=self._font(10, True), fill=MUTED,
+            (WIDTH - 20 - count_width, 68),
+            count_text,
+            font=count_font,
+            fill=MUTED,
         )
 
         row_top = 88
@@ -300,31 +407,130 @@ class TFTDisplay:
 
         self._present(image)
 
-    def show_branching(self, story_title, node_title, choices, selected):
-        image, draw = self._base_frame("Now playing")
-        story_lines = self._wrap(draw, story_title, self._font(13, True), 276)
-        draw.text((20, 88), story_lines[0][:42], font=self._font(13, True), fill=MUTED)
+    @staticmethod
+    def _format_time(seconds):
+        seconds = max(0, int(seconds or 0))
+        return f"{seconds // 60}:{seconds % 60:02d}"
 
-        node_lines = self._wrap(draw, node_title, self._font(19, True), 276)
-        y = 111
-        for line in node_lines[:2]:
+    def show_playback(
+        self, story_title, elapsed=0, duration=0, paused=False
+    ):
+        image, draw = self._base_frame("Now playing")
+
+        title_lines = self._wrap(
+            draw, story_title, self._font(19, True), 276
+        )
+        y = 91
+        for line in title_lines[:3]:
             draw.text((20, y), line, font=self._font(19, True), fill=WHITE)
             y += 25
 
-        if choices:
-            choice = choices[selected % len(choices)]
-            draw.rounded_rectangle(
-                (18, 166, 302, 202), radius=8, fill=PANEL_SELECTED
+        # Playback-state icon.
+        draw.ellipse((132, 139, 188, 195), fill=PANEL_SELECTED)
+        if paused:
+            draw.polygon(
+                [(154, 153), (154, 181), (176, 167)],
+                fill=CYAN,
             )
-            label = self._wrap(draw, "▶ " + choice, self._font(13, True), 250)
-            draw.text((29, 176), label[0][:38], font=self._font(13, True), fill=YELLOW)
+        else:
+            draw.rounded_rectangle(
+                (151, 153, 158, 181), radius=2, fill=CYAN
+            )
+            draw.rounded_rectangle(
+                (163, 153, 170, 181), radius=2, fill=CYAN
+            )
+
+        elapsed = max(0.0, float(elapsed or 0))
+        duration = max(0.0, float(duration or 0))
+        progress = min(1.0, elapsed / duration) if duration > 0 else 0.0
+
+        bar_left, bar_right = 24, 296
+        bar_y = 207
+        draw.rounded_rectangle(
+            (bar_left, bar_y, bar_right, bar_y + 7),
+            radius=4, fill=(48, 65, 84),
+        )
+        if progress > 0:
+            progress_right = bar_left + max(
+                7, int((bar_right - bar_left) * progress)
+            )
+            draw.rounded_rectangle(
+                (bar_left, bar_y, min(bar_right, progress_right), bar_y + 7),
+                radius=4, fill=CYAN,
+            )
+
+        draw.text(
+            (24, 220), self._format_time(elapsed),
+            font=self._font(10, True), fill=WHITE,
+        )
+        total_text = self._format_time(duration)
+        total_width = draw.textbbox(
+            (0, 0), total_text, font=self._font(10, True)
+        )[2]
+        draw.text(
+            (296 - total_width, 220), total_text,
+            font=self._font(10, True), fill=MUTED,
+        )
+
+        self._present(image)
+
+    def show_branching(self, story_title, node_title, choices, selected):
+        image, draw = self._base_frame("Choose your path")
+
+        story_lines = self._wrap(
+            draw, story_title, self._font(11, True), 276
+        )
+        draw.text(
+            (20, 86), story_lines[0],
+            font=self._font(11, True), fill=MUTED,
+        )
+
+        node_lines = self._wrap(
+            draw, node_title, self._font(17, True), 276
+        )
+        y = 108
+        for line in node_lines[:2]:
+            draw.text((20, y), line, font=self._font(17, True), fill=WHITE)
+            y += 22
+
+        if choices:
+            selected = max(0, min(int(selected), len(choices) - 1))
+            first = (selected // 2) * 2
+            visible = choices[first:first + 2]
+
+            card_top, card_bottom = 157, 207
+            card_width = 136
+            for position, choice in enumerate(visible):
+                x = 18 + position * 146
+                is_selected = first + position == selected
+                fill = PANEL_SELECTED if is_selected else PANEL
+                outline = CYAN if is_selected else (48, 67, 88)
+
+                draw.rounded_rectangle(
+                    (x, card_top, x + card_width, card_bottom),
+                    radius=8, fill=fill, outline=outline, width=2,
+                )
+
+                label = self._wrap(
+                    draw, str(choice), self._font(11, True), card_width - 16
+                )
+                text_y = card_top + 9
+                for line in label[:3]:
+                    draw.text(
+                        (x + 8, text_y), line,
+                        font=self._font(11, True),
+                        fill=YELLOW if is_selected else WHITE,
+                    )
+                    text_y += 13
+
             draw.text(
-                (20, 214), f"CHOICE {selected + 1}/{len(choices)}  •  OK TO SELECT",
-                font=self._font(10, True), fill=MUTED,
+                (20, 220),
+                f"CHOICE {selected + 1}/{len(choices)}  -  PRESS OK",
+                font=self._font(10, True), fill=CYAN,
             )
         else:
             draw.text(
-                (20, 185), "END OF STORY  •  PRESS OK",
+                (20, 185), "END OF STORY  -  PRESS OK",
                 font=self._font(12, True), fill=CYAN,
             )
 
@@ -334,6 +540,11 @@ class TFTDisplay:
         if self._closed:
             return
         self._closed = True
+
+        if self._native_handle is not None:
+            self._native_lib.tft_close(self._native_handle)
+            self._native_handle = None
+            self._native_lib = None
 
         if self._request is not None:
             try:
