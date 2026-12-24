@@ -1,6 +1,6 @@
 # StoryBox
 
-**StoryBox** is an offline-first interactive audio-story player built for the **Orange Pi PC Plus** running Armbian with a 32-bit ARM (armhf) userspace. It combines MPV audio playback, physical controls, spoken prompts, branching stories, and an optional 320 × 240 ILI9341 TFT interface.
+**StoryBox** is an offline-first interactive audio-story player built for the **StoryBox device** running Armbian with a 32-bit ARM (armhf) userspace. It combines MPV audio playback, physical controls, spoken prompts, branching stories, and an optional 320 × 240 ILI9341 TFT interface.
 
 The player is designed so a TFT initialization or rendering failure does not prevent audio playback.
 
@@ -23,7 +23,7 @@ The player is designed so a TFT initialization or rendering failure does not pre
 
 ### Supported platform
 
-- Orange Pi PC Plus.
+- StoryBox hardware platform (Orange Pi PC Plus board).
 - Armbian/Debian with ARMv7 and 32-bit armhf userspace.
 - Linux GPIO character-device interface (/dev/gpiochip0).
 - I²C bus 0 for the ADS1115 volume input.
@@ -69,7 +69,7 @@ The rotary encoder uses GPIO lines 2 and 21. The ADS1115 potentiometer input use
 
 ## Installation
 
-> Installation instructions target a fresh supported Orange Pi PC Plus. Review the scripts before running them, and back up existing device data before reinstalling.
+> Installation instructions target a fresh supported StoryBox device (Orange Pi PC Plus hardware). Review the scripts before running them, and back up existing device data before reinstalling.
 
 Install Git and clone the TFT development branch:
 
